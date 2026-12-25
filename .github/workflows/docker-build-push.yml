@@ -17,10 +17,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: docker-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   docker:
     name: Build Docker image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Check out backend
@@ -67,7 +72,9 @@ jobs:
           file: ./Dockerfile
           build-contexts: |
             frontend=./kikoeru-quasar
-          platforms: linux/amd64,linux/arm64
+          # Pull requests verify the Dockerfile without a costly emulated ARM
+          # build. Main and tagged releases continue to publish both platforms.
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
