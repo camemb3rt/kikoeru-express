@@ -209,7 +209,8 @@ async function getMetadata(folder, tagLanguage) {
 
       return db
         .insertWorkMetadata(metadata)
-        .then(() => {
+        .then(async () => {
+          await reconcileDuplicateWorkRows(folder);
           logger.task.info(rjcode, 'Database: metadata added successfully.');
           return 'added';
         })
@@ -348,7 +349,45 @@ async function getWorkMemo(id, dir, readMemo = {}) {
  * 返回一个 Promise 对象，处理结果: 'added', 'skipped' or 'failed'
  * @param {string} folder 音声文件夹对象 { relativePath: '相对路径', rootFolderName: '根文件夹别名', id: '音声ID' }
  */
+async function reconcileDuplicateWorkRows(folder) {
+  const canonicalWork = await db.knex('t_work').select('id').where('id', folder.id).first();
+  if (!canonicalWork) return;
+
+  const staleWorks = await db.knex('t_work')
+    .select('id')
+    .where({ root_folder: folder.rootFolderName, dir: folder.relativePath })
+    .whereNot('id', folder.id);
+
+  for (const staleWork of staleWorks) {
+    await db.knex.transaction(async trx => {
+      const reviews = await trx('t_review').where('work_id', staleWork.id);
+      for (const review of reviews) {
+        const existing = await trx('t_review')
+          .where({ user_name: review.user_name, work_id: folder.id })
+          .first();
+        if (existing) {
+          await trx('t_review').where({ user_name: review.user_name, work_id: folder.id }).update({
+            rating: existing.rating || review.rating,
+            review_text: existing.review_text || review.review_text,
+            progress: existing.progress || review.progress,
+            favorite: Boolean(existing.favorite || review.favorite)
+          });
+        } else {
+          await trx('t_review').insert({ ...review, work_id: folder.id });
+        }
+      }
+      await trx('t_review').where('work_id', staleWork.id).del();
+      await trx('r_tag_work').where('work_id', staleWork.id).del();
+      await trx('r_va_work').where('work_id', staleWork.id).del();
+      await trx('t_work').where('id', staleWork.id).del();
+    });
+
+    logger.main.warn(`-> Removed stale RJ${staleWork.id} metadata row for local folder RJ${folder.id}.`);
+  }
+}
+
 async function processFolder(folder) {
+  await reconcileDuplicateWorkRows(folder);
   return db
     .knex('t_work')
     .select('id')
