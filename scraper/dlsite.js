@@ -1,272 +1,151 @@
-const cheerio = require('cheerio'); // 解析器
+const cheerio = require('cheerio');
 
-const axios = require('./axios'); // 数据请求
-const { nameToUUID, hasLetter, toDlsiteWorkCode } = require('./utils');
-const scrapeWorkMetadataFromHVDB = require('./hvdb');
+const axios = require('./axios');
+const { config } = require('../config');
+const { nameToUUID } = require('./utils');
 
-/**
- * Scrapes static work metadata from public DLsite page HTML.
- * @param {number} id Work id.
- * @param {String} language 标签语言，'ja-jp', 'zh-tw' or 'zh-cn'，默认'zh-cn'
- */
-const scrapeStaticWorkMetadataFromDLsite = (id, language) =>
-  new Promise((resolve, reject) => {
-    const rjcode = id;
-    const dlsiteRjcode = toDlsiteWorkCode(id);
-    const localeQuery = language === 'en-us' ? '?locale=en_US' : '';
-    const url = `https://www.dlsite.com/maniax/work/=/product_id/RJ${dlsiteRjcode}.html${localeQuery}`;
+const TITLE_PATTERN = / \[.+\] \| DLsite$/;
+const RELEASE_PATTERN = /\d{4}-\d{2}-\d{2}/;
+const defaultNVA = { id: nameToUUID('N/A'), name: 'N/A' };
+const localeMap = { 'en-us': 'en_US', 'ja-jp': 'ja_JP', 'zh-cn': 'zh_CN', 'zh-tw': 'zh_TW' };
 
-    const work = { id, tags: [], vas: [] };
-    let AGE_RATINGS, VA, GENRE, RELEASE, SERIES, COOKIE_LOCALE;
-    switch (language) {
-      case 'en-us':
-        COOKIE_LOCALE = 'locale=en_US';
-        AGE_RATINGS = 'Age Rating';
-        GENRE = 'Genre';
-        VA = 'Voice Actor';
-        RELEASE = 'Release Date';
-        SERIES = 'Series';
-        break;
-      case 'ja-jp':
-        COOKIE_LOCALE = 'locale=ja-jp';
-        AGE_RATINGS = '年齢指定';
-        GENRE = 'ジャンル';
-        VA = '声優';
-        RELEASE = '販売日';
-        SERIES = 'シリーズ名';
-        break;
-      case 'zh-tw':
-        COOKIE_LOCALE = 'locale=zh-tw';
-        AGE_RATINGS = '年齡指定';
-        GENRE = '分類';
-        VA = '聲優';
-        RELEASE = '販賣日';
-        SERIES = '系列名';
-        break;
-      default:
-        COOKIE_LOCALE = 'locale=zh-cn';
-        AGE_RATINGS = '年龄指定';
-        GENRE = '分类';
-        VA = '声优';
-        RELEASE = '发售日';
-        SERIES = '系列名';
+function idToCode(id) {
+  const value = String(id).replace(/^RJ/i, '');
+  return `RJ${value.padStart(value.length > 6 ? 8 : 6, '0')}`;
+}
+
+function circleCodeToId(code) {
+  const match = /^(RG|BG|VG)(\d+)$/i.exec(String(code || ''));
+  if (!match) throw new Error(`Unknown DLsite circle code: ${code}`);
+  const typeOffsets = { RG: 0, BG: 1000000000, VG: 2000000000 };
+  return typeOffsets[match[1].toUpperCase()] + parseInt(match[2], 10);
+}
+
+function getLocale(language) {
+  return localeMap[language] || localeMap[config.tagLanguage] || 'en_US';
+}
+
+async function fetchDlsiteJson(url, locale) {
+  const response = await axios.retryGet(url, {
+    retry: {},
+    headers: { cookie: `locale=${locale}`, 'accept-language': locale.replace('_', '-') }
+  });
+  return response.data;
+}
+
+async function fetchStaticData(code, locale) {
+  const data = await fetchDlsiteJson(`https://www.dlsite.com/maniax/api/=/product.json?workno=${code}&locale=${locale}`, locale);
+  if (!Array.isArray(data) || !data[0] || typeof data[0] !== 'object') {
+    throw new Error(`Invalid DLsite static metadata response for ${code}.`);
+  }
+  return data[0];
+}
+
+async function fetchDynamicData(code) {
+  const locale = getLocale();
+  const data = await fetchDlsiteJson(`https://www.dlsite.com/maniax-touch/product/info/ajax?product_id=${code}&locale=${locale}`, locale);
+  const work = data && data[code];
+  if (!work || typeof work !== 'object' || Object.keys(work).length === 0) {
+    throw new Error(`DLsite dynamic metadata for ${code} is missing.`);
+  }
+  return work;
+}
+
+function parseStaticMetadata(data, id) {
+  const creators = data.creaters || data.creators || {};
+  const voiceActors = Array.isArray(creators) ? [] : (creators.voice_by || []);
+  const releaseMatch = RELEASE_PATTERN.exec(data.regist_date || data.update_date || '');
+  const work = {
+    id,
+    title: String(data.product_name || data.work_name || '').replace(TITLE_PATTERN, ''),
+    tags: (data.genres || []).map(tag => ({ id: parseInt(tag.id, 10), name: tag.name })),
+    vas: voiceActors.filter(va => va && va.name).map(va => ({ id: nameToUUID(va.name), name: va.name })),
+    circle: { id: circleCodeToId(data.maker_id), name: data.maker_name || '' },
+    nsfw: Number(data.age_category) === 3,
+    release: releaseMatch ? releaseMatch[0] : ''
+  };
+  if (data.series_id && data.series_name) {
+    const seriesId = parseInt(String(data.series_id).replace(/^SRI/i, ''), 10);
+    if (Number.isFinite(seriesId)) work.series = { id: seriesId, name: data.series_name };
+  }
+  if (!work.vas.length) work.vas = [defaultNVA];
+  return work;
+}
+
+function parseJsonLdMetadata(html, id) {
+  const $ = cheerio.load(html);
+  const product = $('script[type="application/ld+json"]').map((index, element) => {
+    try {
+      return JSON.parse($(element).html());
+    } catch (err) {
+      return null;
     }
+  }).get().find(item => item && item['@type'] === 'Product');
+  if (!product || !product.name || !product.brand || !product.brand.url) {
+    throw new Error('Could not parse basic metadata from DLsite work page.');
+  }
+  const circleCode = /(RG|BG|VG)\d+/i.exec(product.brand.url);
+  if (!circleCode) throw new Error('Could not parse the circle from DLsite work page.');
+  return {
+    id,
+    title: String(product.name).replace(TITLE_PATTERN, ''),
+    tags: [],
+    vas: [defaultNVA],
+    circle: { id: circleCodeToId(circleCode[0]), name: product.brand.name || '' },
+    nsfw: Boolean(product.hasAdultConsideration),
+    release: '',
+    price: product.offers && product.offers.price ? Number(product.offers.price) : 0
+  };
+}
 
-    axios
-      .retryGet(url, {
+async function scrapeStaticWorkMetadataFromDLsite(id, language) {
+  const code = idToCode(id);
+  const locale = getLocale(language);
+  try {
+    return parseStaticMetadata(await fetchStaticData(code, locale), id);
+  } catch (apiError) {
+    const url = `https://www.dlsite.com/maniax/work/=/product_id/${code}.html?locale=${locale}`;
+    try {
+      const response = await axios.retryGet(url, {
         retry: {},
-        headers: { cookie: COOKIE_LOCALE } // 自定义请求头
-      })
-      .then(response => response.data)
-      .then(data => {
-        // 解析
-        // 转换成 jQuery 对象
-        const $ = cheerio.load(data);
-
-        // 标题
-        work.title = $('meta[property="og:title"]').attr('content');
-        // fallback
-        if (work.title === undefined) {
-          work.title = $(`a[href="${url}"] span`).text();
-        }
-
-        // 'xxxxx [circle_name] | DLsite' => 'xxxxx'
-        const titlePattern = / \[.+\] \| DLsite$/;
-        work.title = work.title.replace(titlePattern, '');
-
-        // 社团
-        const circleElement = $('span[class="maker_name"]').children('a');
-        const circleUrl = circleElement.attr('href');
-        const circleName = circleElement.text();
-        work.circle = circleUrl && circleName ? { id: parseInt(circleUrl.substr(-10, 5)), name: circleName } : {};
-
-        const workOutline = $('#work_outline');
-        // NSFW
-        const R18 = workOutline
-          .children('tbody')
-          .children('tr')
-          .children('th')
-          .filter(function () {
-            return $(this).text() === AGE_RATINGS;
-          })
-          .parent()
-          .children('td')
-          .find('span:first')
-          .text();
-        work.nsfw = R18 === 'R18';
-
-        // 贩卖日 (YYYY-MM-DD)
-        const release = workOutline
-          .children('tbody')
-          .children('tr')
-          .children('th')
-          .filter(function () {
-            return $(this).text() === RELEASE;
-          })
-          .parent()
-          .children('td')
-          .text()
-          .replace(/[^0-9]/gi, '');
-        work.release =
-          release.length >= 8 ? `${release.slice(0, 4)}-${release.slice(4, 6)}-${release.slice(6, 8)}` : '';
-
-        // 系列
-        const seriesElement = workOutline
-          .children('tbody')
-          .children('tr')
-          .children('th')
-          .filter(function () {
-            return $(this).text() === SERIES;
-          })
-          .parent()
-          .children('td')
-          .children('a');
-        if (seriesElement.length) {
-          const seriesUrl = seriesElement.attr('href');
-          if (seriesUrl.match(/SRI(\d{10})/)) {
-            work.series = {
-              id: parseInt(seriesUrl.match(/SRI(\d{10})/)[1]),
-              name: seriesElement.text()
-            };
-          }
-        }
-
-        // 标签
-        workOutline
-          .children('tbody')
-          .children('tr')
-          .children('th')
-          .filter(function () {
-            return $(this).text() === GENRE;
-          })
-          .parent()
-          .children('td')
-          .children('div')
-          .children('a')
-          .each(function () {
-            const tagUrl = $(this).attr('href');
-            const tagName = $(this).text();
-            if (tagUrl.match(/genre\/(\d{3})/)) {
-              work.tags.push({
-                id: parseInt(tagUrl.match(/genre\/(\d{3})/)[1]),
-                name: tagName
-              });
-            }
-          });
-
-        // 声优
-        workOutline
-          .children('tbody')
-          .children('tr')
-          .children('th')
-          .filter(function () {
-            return $(this).text() === VA;
-          })
-          .parent()
-          .children('td')
-          .children('a')
-          .each(function () {
-            const vaName = $(this).text().trim();
-            work.vas.push({
-              id: nameToUUID(vaName),
-              name: vaName
-            });
-          });
-
-        if (work.tags.length === 0 && work.vas.length === 0) {
-          reject(new Error("Couldn't parse data from DLsite work page."));
-        }
-      })
-      .then(() => {
-        if (work.vas.length === 0) {
-          // 从 DLsite 抓不到声优信息时, 从 HVDB 抓取声优信息
-          scrapeWorkMetadataFromHVDB(id)
-            .then(metadata => {
-              if (metadata.vas.length <= 1) {
-                // N/A
-                work.vas = metadata.vas;
-              } else {
-                // 过滤掉英文的声优名
-                metadata.vas.forEach(function (va) {
-                  if (!hasLetter(va.name)) {
-                    work.vas.push(va);
-                  }
-                });
-              }
-
-              resolve(work);
-            })
-            .catch(error => {
-              reject(new Error(error.message));
-            });
-        } else {
-          resolve(work);
-        }
-      })
-      .catch(error => {
-        if (error.response) {
-          // 请求已发出，但服务器响应的状态码不在 2xx 范围内
-          reject(new Error(`Couldn't request work page HTML (${url}), received: ${error.response.status}.`));
-        } else {
-          reject(error);
-        }
+        headers: { cookie: `locale=${locale}`, 'accept-language': locale.replace('_', '-') }
       });
-  });
-
-/**
- * Requests dynamic work metadata from public DLsite API.
- * @param {number} id Work id.
- */
-const scrapeDynamicWorkMetadataFromDLsite = id =>
-  new Promise((resolve, reject) => {
-    const rjcode = id;
-    const dlsiteRjcode = toDlsiteWorkCode(id);
-    const url = `https://www.dlsite.com/maniax-touch/product/info/ajax?product_id=RJ${dlsiteRjcode}`;
-
-    console.log(`-> [RJ${rjcode}] 从 DLSite 抓取 Dynamic 元数据中...`);
-
-    axios
-      .retryGet(url, { retry: {} })
-      .then(response => response.data[`RJ${dlsiteRjcode}`])
-      .then(data => {
-        const work = {};
-        work.dl_count = data.dl_count ? data.dl_count : '0'; // 售出数
-        work.rate_average_2dp = data.rate_average_2dp ? data.rate_average_2dp : 0.0; // 平均评价
-        work.rate_count = data.rate_count ? data.rate_count : 0; // 评价数量
-        work.rate_count_detail = data.rate_count_detail; // 评价分布明细
-        work.review_count = data.review_count; // 评论数量
-        work.price = data.price; // 价格
-        work.release = data.regist_date.slice(0, 10); // 发售日期
-        if (data.rank.length) {
-          work.rank = data.rank; // 成绩
-        }
-        resolve(work);
-      })
-      .catch(error => {
-        if (error.response) {
-          // 请求已发出，但服务器响应的状态码不在 2xx 范围内
-          reject(new Error(`Couldn't request work page HTML (${url}), received: ${error.response.status}.`));
-        } else {
-          reject(error);
-        }
-      });
-  });
-
-/**
- * Scrapes work metadata from public DLsite page HTML.
- * @param {number} id Work id.
- * @param {String} language 标签语言，'ja-jp', 'zh-tw' or 'zh-cn'，默认'zh-cn'
- */
-const scrapeWorkMetadataFromDLsite = (id, language) => {
-  return Promise.all([scrapeStaticWorkMetadataFromDLsite(id, language), scrapeDynamicWorkMetadataFromDLsite(id)]).then(
-    res => {
-      const work = {};
-      return Object.assign(work, res[0], res[1]);
+      console.warn(`[${code}] JSON metadata unavailable; using page metadata: ${apiError.message}`);
+      return parseJsonLdMetadata(response.data, id);
+    } catch (htmlError) {
+      throw new Error(`DLsite metadata request failed for ${code}: ${apiError.message}; page fallback: ${htmlError.message}`);
     }
-  );
-};
+  }
+}
 
-module.exports = {
-  scrapeWorkMetadataFromDLsite,
-  scrapeDynamicWorkMetadataFromDLsite
-};
+async function scrapeDynamicWorkMetadataFromDLsite(id) {
+  const code = idToCode(id);
+  console.log(`-> [${code}] Fetching dynamic metadata from DLsite...`);
+  try {
+    const data = await fetchDynamicData(code);
+    const releaseMatch = RELEASE_PATTERN.exec(data.regist_date || '');
+    return {
+      dl_count: data.dl_count == null ? '0' : String(data.dl_count),
+      rate_average_2dp: data.rate_average_2dp || 0,
+      rate_count: data.rate_count || 0,
+      rate_count_detail: data.rate_count_detail || [],
+      review_count: data.review_count || 0,
+      price: data.price || 0,
+      rank: Array.isArray(data.rank) && data.rank.length ? data.rank : undefined,
+      ...(releaseMatch ? { release: releaseMatch[0] } : {})
+    };
+  } catch (err) {
+    console.warn(`[${code}] Dynamic metadata unavailable; continuing with static metadata: ${err.message}`);
+    return { dl_count: '0', rate_average_2dp: 0, rate_count: 0, rate_count_detail: [], review_count: 0, price: 0 };
+  }
+}
+
+async function scrapeWorkMetadataFromDLsite(id, language) {
+  const [staticData, dynamicData] = await Promise.all([
+    scrapeStaticWorkMetadataFromDLsite(id, language),
+    scrapeDynamicWorkMetadataFromDLsite(id)
+  ]);
+  return Object.assign({}, staticData, dynamicData, { price: dynamicData.price || staticData.price || 0 });
+}
+
+module.exports = { scrapeWorkMetadataFromDLsite, scrapeDynamicWorkMetadataFromDLsite };
