@@ -354,6 +354,7 @@ async function processFolder(folder) {
     .first()
     .then(res => {
       const rjcode = folder.id;
+      const coverTypes = ['main', 'sam', '240x240'];
       const count = res['count(*)'];
       if (count) {
         // 查询数据库，检查是否已经写入该音声的元数据
