@@ -262,6 +262,7 @@ async function* getFolderList(rootFolder, current = '', depth = 0, callback = fu
  * @param {String} rjcode Work RJ code (only the 6 digits, zero-padded).
  */
 const manualCoverMarkerPath = rjcode => path.join(config.coverFolderDir, `RJ${rjcode}_img_manual`);
+const coverExtensions = ['jpg', 'png', 'webp'];
 
 const hasManualCover = rjcode => fs.existsSync(manualCoverMarkerPath(rjcode));
 
@@ -269,10 +270,7 @@ const deleteCoverImageFromDisk = rjcode =>
   new Promise((resolve, reject) => {
     const types = ['main', 'sam', '240x240', '360x360'];
     try {
-      [...types.flatMap(type => [
-        `RJ${rjcode}_img_${type}.jpg`,
-        `RJ${rjcode}_img_${type}.png`
-      ]), `RJ${rjcode}_img_manual`].forEach(filename => {
+      [...types.flatMap(type => coverExtensions.map(extension => `RJ${rjcode}_img_${type}.${extension}`)), `RJ${rjcode}_img_manual`].forEach(filename => {
         try {
           fs.unlinkSync(path.join(config.coverFolderDir, filename));
         } catch (err) {
@@ -304,10 +302,15 @@ const saveCoverImageToDisk = async (stream, rjcode, type, expectedLength) => {
     throw new Error(`Cover download was incomplete (received ${image.length} of ${expectedLength} bytes).`);
   }
 
-  const destination = path.join(config.coverFolderDir, `RJ${rjcode}_img_${type}.jpg`);
+  const extension = isPng ? 'png' : (isWebp ? 'webp' : 'jpg');
+  const destination = path.join(config.coverFolderDir, `RJ${rjcode}_img_${type}.${extension}`);
   const temporary = `${destination}.tmp`;
   fs.writeFileSync(temporary, image);
   fs.renameSync(temporary, destination);
+  coverExtensions.filter(oldExtension => oldExtension !== extension).forEach(oldExtension => {
+    fs.rmSync(path.join(config.coverFolderDir, `RJ${rjcode}_img_${type}.${oldExtension}`), { force: true });
+  });
+  return extension;
 };
 
 module.exports = {
@@ -318,6 +321,7 @@ module.exports = {
   saveCoverImageToDisk,
   hasManualCover,
   manualCoverMarkerPath,
+  coverExtensions,
   supportedMediaExtList,
   supportedSubtitleExtList,
   supportedImageExtList,

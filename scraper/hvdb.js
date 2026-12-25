@@ -1,7 +1,24 @@
 const htmlparser = require('htmlparser2'); // 解析器
+const cheerio = require('cheerio');
 
 const axios = require('./axios'); // 数据请求
 const { nameToUUID } = require('./utils');
+
+const hvdbWorkUrl = id => `https://hvdb.me/Dashboard/WorkDetails/${id}`;
+
+/**
+ * Resolves HVDB's public cover image for a work. HVDB currently publishes
+ * this as an Open Graph WebP image, so callers must preserve its extension.
+ */
+const getHVDBCoverUrl = async id => {
+  const response = await axios.retryGet(hvdbWorkUrl(id), { retry: {} });
+  const $ = cheerio.load(response.data);
+  const coverUrl = $('meta[property="og:image"]').attr('content') || $('img').first().attr('src');
+  if (!coverUrl || !/^https:\/\/images\.hvdb\.me\//.test(coverUrl)) {
+    throw new Error("Couldn't find a cover image on the HVDB work page.");
+  }
+  return coverUrl;
+};
 
 /**
  * Scrapes work metadata from public HVDB page HTML.
@@ -10,7 +27,7 @@ const { nameToUUID } = require('./utils');
 const scrapeWorkMetadataFromHVDB = id =>
   new Promise((resolve, reject) => {
     const rjcode = id;
-    const url = `https://hvdb.me/Dashboard/WorkDetails/${id}`;
+    const url = hvdbWorkUrl(id);
 
     console.log(`[RJ${rjcode}] 从 HVDB 抓取元数据...`);
     axios
@@ -103,3 +120,4 @@ const scrapeWorkMetadataFromHVDB = id =>
   });
 
 module.exports = scrapeWorkMetadataFromHVDB;
+module.exports.getHVDBCoverUrl = getHVDBCoverUrl;

@@ -7,12 +7,13 @@ const axios = require('../scraper/axios.js'); // 数据请求
 const { scrapeWorkMetadataFromDLsite, scrapeDynamicWorkMetadataFromDLsite } = require('../scraper/dlsite');
 const { scrapeWorkMetadataFromAsmrOne } = require('../scraper/asmrOne');
 const scrapeWorkMetadataFromHVDB = require('../scraper/hvdb');
+const { getHVDBCoverUrl } = scrapeWorkMetadataFromHVDB;
 const { scrapeWorkMemo } = require('../scraper/memo');
 
 const db = require('../database/db');
 const { createSchema } = require('../database/schema');
 
-const { getFolderList, deleteCoverImageFromDisk, saveCoverImageToDisk, hasManualCover } = require('./utils');
+const { getFolderList, deleteCoverImageFromDisk, saveCoverImageToDisk, hasManualCover, coverExtensions } = require('./utils');
 const { md5 } = require('../auth/utils');
 const { nameToUUID, toDlsiteWorkCode } = require('../scraper/utils');
 
@@ -273,25 +274,33 @@ const getCoverImage = async (id, types) => {
     logger.task.warn(rjcode, `Could not resolve the DLsite cover code: ${err.message}`);
   }
 
+  let hvdbCoverUrl;
+  try {
+    hvdbCoverUrl = await getHVDBCoverUrl(id);
+  } catch (err) {
+    logger.task.warn(rjcode, `Could not resolve the HVDB cover image: ${err.message}`);
+  }
+
   const results = await Promise.all(
     types.map(async type => {
       const urls = [getDlsiteCoverUrl(Number(dlsiteCoverCode), type)];
       if (dlsiteCoverCode !== String(id)) urls.push(getDlsiteCoverUrl(id, type));
       urls.push(`https://api.asmr-200.com/api/cover/${id}.jpg?type=${type}`);
+      if (hvdbCoverUrl) urls.push(hvdbCoverUrl);
 
       for (const url of urls) {
         try {
           const imageRes = await axios.retryGet(url, { responseType: 'stream', retry: {} });
           const expectedLength = Number(imageRes.headers['content-length']) || undefined;
-          await saveCoverImageToDisk(imageRes.data, rjcode, type, expectedLength);
-          logger.task.info(rjcode, `Cover image RJ${rjcode}_img_${type}.jpg downloaded successfully.`);
+          const extension = await saveCoverImageToDisk(imageRes.data, rjcode, type, expectedLength);
+          logger.task.info(rjcode, `Cover image RJ${rjcode}_img_${type}.${extension} downloaded successfully.`);
           return 'added';
         } catch (err) {
           logger.task.warn(rjcode, `Cover source failed for ${type}: ${err.message}`);
         }
       }
 
-      logger.task.error(rjcode, `Could not download cover image RJ${rjcode}_img_${type}.jpg.`);
+      logger.task.warn(rjcode, `Could not download optional cover image RJ${rjcode}_img_${type}.`);
       return 'failed';
     })
   );
@@ -302,7 +311,7 @@ const getCoverImage = async (id, types) => {
 const getMissingCoverTypes = id => {
   if (hasManualCover(String(id))) return [];
   const coverTypes = ['main', 'sam', '240x240'];
-  return coverTypes.filter(type => !fs.existsSync(path.join(config.coverFolderDir, `RJ${id}_img_${type}.jpg`)));
+  return coverTypes.filter(type => !coverExtensions.some(extension => fs.existsSync(path.join(config.coverFolderDir, `RJ${id}_img_${type}.${extension}`))));
 };
 
 /**
@@ -345,25 +354,18 @@ async function processFolder(folder) {
     .first()
     .then(res => {
       const rjcode = folder.id;
-      const coverTypes = ['main', 'sam', '240x240'];
       const count = res['count(*)'];
       if (count) {
         // 查询数据库，检查是否已经写入该音声的元数据
         // 已经成功写入元数据
         // 检查音声封面图片是否缺失
-        const lostCoverTypes = [];
-        coverTypes.forEach(type => {
-          const coverPath = path.join(config.coverFolderDir, `RJ${rjcode}_img_${type}.jpg`);
-          if (!fs.existsSync(coverPath)) {
-            lostCoverTypes.push(type);
-          }
-        });
+        const lostCoverTypes = getMissingCoverTypes(folder.id);
 
         if (lostCoverTypes.length) {
           logger.task.add(rjcode);
           logger.task.info(rjcode, 'Cover image is missing. Downloading it again...');
 
-          return getCoverImage(folder.id, lostCoverTypes);
+          return getCoverImage(folder.id, lostCoverTypes).then(() => 'updated');
         } else {
           return 'skipped';
         }
@@ -381,8 +383,8 @@ async function processFolder(folder) {
                 return 'failed';
               } else {
                 // 下载封面图片
-                logger.task.info(rjcode, 'Downloading cover image from DLsite...');
-                return getCoverImage(folder.id, coverTypes);
+                logger.task.info(rjcode, 'Downloading optional cover images from DLsite, ASMR.one, and HVDB...');
+                return getCoverImage(folder.id, coverTypes).then(() => 'added');
               }
             });
           }
