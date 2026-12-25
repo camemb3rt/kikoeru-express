@@ -200,6 +200,9 @@ async function getMetadata(folder, tagLanguage) {
     .then(async metadata => {
       logger.task.info(rjcode, 'Metadata fetched successfully. Adding it to the database...');
 
+      // Remote providers can resolve a translated work to its original DLsite
+      // code. The library row must always remain tied to the local folder.
+      metadata.id = folder.id;
       metadata.rootFolderName = folder.rootFolderName;
       metadata.dir = folder.relativePath;
       metadata.addTime = folder.addTime;
