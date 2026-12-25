@@ -4,7 +4,7 @@ const express = require('express');
 const router = express.Router();
 const { param, query } = require('express-validator');
 const db = require('../database/db');
-const { getTrackList, toTree, manualCoverMarkerPath } = require('../filesystem/utils');
+const { getTrackList, toTree, manualCoverMarkerPath, coverExtensions } = require('../filesystem/utils');
 const { config } = require('../config');
 const normalize = require('./utils/normalize');
 const { isValidRequest } = require('./utils/validate');
@@ -23,7 +23,7 @@ const getCoverPath = (rjcode, type) => {
     }
   }
 
-  for (const extension of ['jpg', 'png']) {
+  for (const extension of coverExtensions) {
     const coverPath = path.join(config.coverFolderDir, `RJ${rjcode}_img_${type}.${extension}`);
     if (fs.existsSync(coverPath)) return coverPath;
   }
@@ -71,7 +71,7 @@ router.put(
       }
       fs.mkdirSync(config.coverFolderDir, { recursive: true });
       coverTypes.forEach(type => {
-        for (const oldExtension of ['jpg', 'png']) {
+        for (const oldExtension of coverExtensions) {
           if (oldExtension !== extension) {
             fs.rmSync(path.join(config.coverFolderDir, `RJ${rjcode}_img_${type}.${oldExtension}`), { force: true });
           }
