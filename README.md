@@ -7,6 +7,7 @@ It is maintained together with the Vue/Quasar frontend in [kikoeru-quasar](https
 ## Highlights in this fork
 
 - English-first metadata scraping from DLsite and ASMR.one, with HVDB as a fallback.
+- Updated DLsite metadata scraping uses its current product JSON endpoint, gracefully retains static metadata when the retired dynamic endpoint is unavailable, and falls back to public page data for translated or region-limited works.
 - Translation-aware cover downloads: translated work IDs are resolved to the original DLsite cover artwork, with ASMR.one and HVDB cover fallbacks.
 - Manual JPEG or PNG cover uploads, retained during later metadata scans.
 - Support for `.lrc`, `.vtt`, and `.srt` lyric/subtitle files.
